@@ -38,6 +38,11 @@ unsigned g_render_camera_offset = 0;
 void* g_injected_camera = nullptr;
 float g_clean_transform[kCameraTransformFloats];
 
+// The render camera of the view manager whose update is running, until the pose
+// has been composed into it, so that a second derivation of it in one update
+// cannot take the posed transform for the clean one. Null otherwise.
+void* g_render_camera = nullptr;
+
 float* WorldTransform(void* camera) {
     return reinterpret_cast<float*>(
         reinterpret_cast<std::uint8_t*>(camera) + g_world_transform_offset);
@@ -70,10 +75,22 @@ void __fastcall ViewManagerUpdateDetour(void* view_manager, void* frame) {
     }
     g_injected_camera = nullptr;
 
+    g_render_camera = RenderCamera(view_manager);
     g_original_view_manager_update(view_manager, frame);
+    g_render_camera = nullptr;
 }
 
 void __fastcall ViewMatrixDetour(void* camera) {
+    // From the December 2026 update the view manager goes on to three more
+    // viewports after the render camera, and this runs on their cameras too.
+    // Those copy the render camera's transform, head pose included, so
+    // composing here would turn them twice and lose the render camera's clean
+    // transform.
+    if (camera != g_render_camera) {
+        g_original_view_matrix(camera);
+        return;
+    }
+
     float* world = WorldTransform(camera);
     std::memcpy(g_clean_transform, world, sizeof(g_clean_transform));
 
@@ -89,6 +106,7 @@ void __fastcall ViewMatrixDetour(void* camera) {
     // here instead would leave the head pose reaching nothing but the motion
     // vectors, which draws a smear across a view that never moved.
     if (ApplyTrackingToCameraTransform(world)) g_injected_camera = camera;
+    g_render_camera = nullptr;
 
     g_original_view_matrix(camera);
 }

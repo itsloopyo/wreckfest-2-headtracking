@@ -156,6 +156,11 @@ if(WF2_BUILD_TESTS)
     wf2_add_test(game_state src/game_state.cpp ${WF2_REGISTRY_SOURCES})
     target_link_libraries(wf2_game_state_tests PRIVATE cameraunlock minhook)
 
+    # Which camera the detours compose the head pose into, and that they take it
+    # back out. The test compiles camera_hook.cpp into itself to reach them.
+    wf2_add_test(camera_hook ${WF2_REGISTRY_SOURCES})
+    target_link_libraries(wf2_camera_hook_tests PRIVATE cameraunlock cameraunlock_hooks minhook)
+
     # The per-build offset registry. Append-only is a policy the compiler cannot
     # enforce, so the shipped profile's fingerprint and every offset the render
     # path uses are pinned here against .lab/NOTES.md, along with the newest-

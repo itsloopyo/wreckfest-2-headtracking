@@ -31,7 +31,8 @@ struct OffsetTable {
     unsigned int view_manager_update_rva;
 
     // BCORE::Camera's view matrix derivation, called once per rendered frame
-    // from the view manager update above, and from nowhere else in the image.
+    // from the view manager update above. From the December 2026 update it also
+    // runs on the cameras of three more viewports, which the hook passes by.
     // It rolls the camera's eight-deep history of view matrices forward, writes
     // a fresh one by inverting the camera-to-world transform, and then rebuilds
     // the frustum from it. The head pose is composed into that transform
@@ -160,6 +161,10 @@ struct OffsetTable {
     // state, `(unsigned)(state - lo) <= (hi - lo)` - and this reproduces it by
     // reading the field rather than calling it, so a stale offset after a patch
     // cannot end with the mod jumping into whatever the address then holds.
+    //
+    // Not part of IsProfileComplete: nothing but a log line reads these, so a
+    // build whose values were not found leaves them zero and the mod skips the
+    // read.
     unsigned int net_client_ptr_rva;
     unsigned int net_client_state;
     unsigned int net_client_session_lo;
@@ -185,8 +190,7 @@ inline bool IsProfileComplete(const BuildProfile& p) {
         && p.Offsets.view_manager_render_camera != 0
         && p.Offsets.garage_camera_vtable_rva != 0
         && p.Offsets.gameplay_state_ptr_rva != 0
-        && p.Offsets.race_phase_offset != 0
-        && p.Offsets.net_client_ptr_rva != 0;
+        && p.Offsets.race_phase_offset != 0;
 }
 
 }  // namespace wf2_ht::builds

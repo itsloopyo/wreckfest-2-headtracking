@@ -315,11 +315,8 @@ bool ApplyTrackingToCameraTransform(float* transform) {
 
     ApplyRequestedMode();
 
-    // One camera reaches this per rendered frame on the build the mod has a
-    // profile for, so this is the frame delta rather than a fraction of one.
-    // Measured, not inferred from the single caller: across a race only the
-    // render camera moved (46.87 degrees of yaw over the sample, against 0.05
-    // on each of the view manager's three other embedded cameras).
+    // The hook passes the render camera alone, once per view manager update, so
+    // this is the frame delta rather than a fraction of one.
     const float dt = g_frame_clock.Tick();
 
     // The pipeline advances whatever the gate says. Freezing it in the garage
