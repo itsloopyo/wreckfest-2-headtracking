@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.3] - 2026-12-11
+
+### Fixed
+
+- keep the head pose to the player's own camera
+- find the camera and race state on the December 2026 game update
+
 ## [0.2.2] - 2026-10-22
 
 ### Added
