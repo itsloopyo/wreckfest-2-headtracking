@@ -178,6 +178,10 @@ void TheCompletenessGateTest() {
     placeholder = kSteamProfile_20260709;
     placeholder.Offsets.race_phase_offset = 0;
     Check(!IsProfileComplete(placeholder), "a zero race phase offset is refused");
+
+    placeholder = kSteamProfile_20260709;
+    placeholder.Offsets.net_client_ptr_rva = 0;
+    Check(IsProfileComplete(placeholder), "a zero NetClient static is allowed: only a log line reads it");
 }
 
 void TheRegistryTest() {

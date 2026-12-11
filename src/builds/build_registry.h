@@ -20,7 +20,7 @@ extern const std::size_t kKnownProfileCount;
 
 enum class ProfileSelection {
     Matched,       // Fingerprint matched a complete measured profile; safe to hook.
-    Discovered,    // No measured profile, but runtime discovery resolved every value.
+    Discovered,    // No measured profile, but runtime discovery resolved every required value.
     Incomplete,    // Fingerprint matched, but the profile is a placeholder.
     Inconsistent,  // Fingerprint matched, but runtime discovery disagrees with the profile.
     NoMatch,       // Unknown build, and runtime discovery failed.

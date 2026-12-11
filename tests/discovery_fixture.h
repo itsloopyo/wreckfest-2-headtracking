@@ -69,6 +69,26 @@ struct Layout {
 struct Faults {
     bool no_pause_strings = false;
     bool second_tail_jump = false;
+    // The update calling the derivation and going on to more viewports, whose
+    // cameras the derivation is called and tail-jumped to on as well. How it
+    // hands the render camera on: "call" `lea rcx, [vm+camera] ; call`, "copy"
+    // `lea r12, [vm+camera] ; mov rcx, r12 ; call`, "copy_out" `lea rcx,
+    // [vm+camera] ; mov r12, rcx ; call`; and shapes that do not:
+    // "copy_backwards" `lea r12, [vm+camera] ; mov r12, rcx ; call`, "copy_32"
+    // `lea r12, [vm+camera] ; mov ecx, r12d ; call`, and "elsewhere", the
+    // derivation called on the next camera.
+    std::string update_handoff;
+    bool handoff_joined = false;            // a branch landing on that call with rcx still the view manager
+    bool viewport_callers = false;          // the tail-jumping update, with the viewports' callers as well
+    bool no_inversion = false;              // the derivation overwriting rcx ahead of its copy of it
+    // The tick that passes the countdown to a call and tests the sign of what
+    // it returns: "corrected"; "static_first", the static loaded ahead of the
+    // countdown; "no_cl", without `mov cl, 1`; and shapes that are not it:
+    // "unsigned", tested with jae; "joined", a branch landing between the
+    // countdown's load and the call; "short_js", the js landing on the phase
+    // write; "phase_jge", the phase's jne a jge; "flags_lost", a test after it;
+    // "base_lost", the object's register reloaded before the write.
+    std::string countdown_call;
     bool second_update_caller = false;
     bool three_cameras = false;
     bool no_photo_mode_rtti = false;
@@ -83,6 +103,7 @@ struct Faults {
     bool second_countdown_tick = false;
     bool second_pause_function = false;
     bool second_range_check = false;        // with a different session range
+    bool session_asks_server = false;       // the session's own range check beside a NetServer load
     bool second_server_field = false;
     bool second_active_field = false;       // a second field pointed at every controller
     bool controller_twice = false;          // one controller constructed at two offsets
@@ -357,6 +378,7 @@ inline void Fixture::Build() {
         Begin("update_view_matrix");
         Push(RBX);
         SubRsp(0x20);
+        if (F.no_inversion) B({ 0x33, 0xC9 });             // xor ecx, ecx
         MovRegReg(RBX, RCX);
         LeaMem(RDX, RBX, L.transform);
         LeaMem(RCX, RBX, L.view_matrix);
@@ -379,8 +401,69 @@ inline void Fixture::Build() {
         Jmp(target);
         End();
     };
+    // The viewports past the render camera's, each with a camera at +0x50 that
+    // the derivation runs on.
+    const std::uint32_t viewport = L.render_camera + 8 * L.camera_stride;
+    auto calling_update = [&] {
+        Begin("vm_update");
+        Push(RDI);
+        B({ 0x41, 0x54 });                                 // push r12
+        SubRsp(0x48);
+        MovRegReg(RBP, RCX);
+        if (F.handoff_joined) {
+            B({ 0x85, 0xD2 });                             // test edx, edx
+            B({ 0x0F, 0x84 }); Rel32To("vm_update_handoff");  // jz the call
+        }
+        const std::string& h = F.update_handoff;
+        if (h == "copy" || h == "copy_backwards" || h == "copy_32") {
+            LeaMem(12, RBP, L.render_camera);
+            if (h == "copy") MovRegReg(RCX, 12);
+            else if (h == "copy_backwards") MovRegReg(12, RCX);
+            else B({ 0x41, 0x8B, 0xCC });                  // mov ecx, r12d
+        } else if (h == "elsewhere") {
+            LeaMem(RCX, RBP, L.render_camera + L.camera_stride);
+        } else {
+            LeaMem(RCX, RBP, L.render_camera);
+            if (h == "copy_out") MovRegReg(12, RCX);
+        }
+        labels_["vm_update_handoff"] = Here();
+        Call("update_view_matrix");
+        B({ 0x49, 0x8B, 0xD4 });                           // mov rdx, r12
+        LeaMem(RCX, RBP, viewport);
+        Call("viewport_cameras");
+        LeaMem(RCX, RBP, viewport);
+        Call("viewport_blend");
+        AddRsp(0x48);
+        B({ 0x41, 0x5C });                                 // pop r12
+        Pop(RDI);
+        Ret();
+        End();
+    };
+    auto viewports = [&] {
+        Begin("viewport_cameras");
+        Push(RBX);
+        SubRsp(0x20);
+        LeaMem(RBX, RCX, 0x50);
+        MovRegReg(RCX, RBX);
+        Call("update_view_matrix");
+        AddRsp(0x20);
+        Pop(RBX);
+        Ret();
+        End();
+        Begin("viewport_blend");
+        Push(RDI);
+        SubRsp(0x20);
+        MovRegReg(RBP, RCX);
+        LeaMem(RCX, RBP, 0x50);
+        AddRsp(0x20);
+        Pop(RDI);
+        Jmp("update_view_matrix");
+        End();
+    };
     emit.push_back([&] {
-        update_body("vm_update", "update_view_matrix");
+        if (F.update_handoff.empty()) update_body("vm_update", "update_view_matrix");
+        else calling_update();
+        if (!F.update_handoff.empty() || F.viewport_callers) viewports();
         if (F.second_tail_jump) update_body("vm_update_twin", "update_view_matrix");
     });
     emit.push_back([&] {
@@ -447,7 +530,46 @@ inline void Fixture::Build() {
         BeginLeaf("race_started");
         B({ 0x88, 0x0D }); RipTo(race_flag, 0);            // mov [rip+flag], cl
         Ret();
-        for (int copy = 0; copy < (F.second_countdown_tick ? 2 : 1); ++copy) {
+        if (!F.countdown_call.empty()) {
+            const std::string& tick = F.countdown_call;
+            Begin("network_countdown");
+            B({ 0x8B, 0xC2 });                              // mov eax, edx
+            Ret();
+            End();
+            Begin("countdown_tick_corrected");
+            Push(RSI);
+            SubRsp(0x20);
+            MovRegReg(RSI, RCX);
+            if (tick == "joined") {
+                B({ 0x85, 0xC9 });                          // test ecx, ecx
+                B({ 0x0F, 0x84 }); Rel32To("tick_static");  // jz past the countdown's load
+            }
+            CmpDwordImm8(RSI, L.race_phase, static_cast<std::uint8_t>(L.phase_countdown));
+            B({ 0x48, 0x89, 0x6C, 0x24, 0x48 });            // mov [rsp+0x48], rbp
+            B({ 0x48, 0x89, 0x74, 0x24, 0x50 });            // mov [rsp+0x50], rsi
+            B({ 0x0F, static_cast<std::uint8_t>(tick == "phase_jge" ? 0x8D : 0x85) });  // jne / jge done
+            Rel32To("tick_done");
+            if (tick == "flags_lost") B({ 0x85, 0xD2 });    // test edx, edx
+            if (tick == "base_lost") MovRegReg(RSI, RDX);
+            if (tick == "static_first") MovRegRip(RCX, gs_static);
+            B({ 0x8B, 0x96 }); D32(L.countdown);            // mov edx, [rsi+countdown]
+            labels_["tick_static"] = Here();
+            if (tick != "static_first") MovRegRip(RCX, gs_static);
+            Call("network_countdown");
+            B({ 0x85, 0xC0 });                              // test eax, eax
+            B({ 0x0F, static_cast<std::uint8_t>(tick == "unsigned" ? 0x83 : 0x88) });  // js / jae
+            Rel32To(tick == "short_js" ? "tick_write" : "tick_done");
+            if (tick != "no_cl") B({ 0xB1, 0x01 });         // mov cl, 1
+            labels_["tick_write"] = Here();
+            MovDwordImm(RSI, L.race_phase, L.phase_countdown + 1);
+            Call("race_started");
+            labels_["tick_done"] = Here();
+            AddRsp(0x20);
+            Pop(RSI);
+            Ret();
+            End();
+        }
+        for (int copy = 0; copy < (F.countdown_call.empty() ? 1 : 0) + (F.second_countdown_tick ? 1 : 0); ++copy) {
             Begin(copy == 0 ? "countdown_tick" : "countdown_tick_twin");
             Push(RSI);
             SubRsp(0x20);
@@ -538,6 +660,7 @@ inline void Fixture::Build() {
             B({ 0x85, 0xC0 });                             // test eax, eax
         }
         B({ 0x0F, 0x96, 0xC0 });                           // setbe al
+        if (F.session_asks_server) MovRegRip(RCX, server_static);
         AddRsp(0x28);
         Ret();
         End();

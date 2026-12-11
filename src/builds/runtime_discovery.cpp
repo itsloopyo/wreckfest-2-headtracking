@@ -52,7 +52,7 @@ const std::size_t kOffsetFieldCount = sizeof(kOffsetFields) / sizeof(kOffsetFiel
 
 namespace {
 
-constexpr int kRax = 0, kRcx = 1, kRdx = 2, kRsp = 4;
+constexpr int kRax = 0, kRcx = 1, kRdx = 2, kRbx = 3, kRsp = 4, kRbp = 5, kRdi = 7, kR12 = 12;
 
 // The camera constructor's seeds: near 0.1, far 1000.0 and a vertical field of
 // view of 1.024779 rad, stored as three consecutive floats.
@@ -480,8 +480,49 @@ struct Discovery {
         return true;
     }
 
-    // ViewManager::Update ends by restoring its saved registers and tail-jumping
-    // to Camera::UpdateViewMatrix with rcx pointing at the render camera.
+    // Whether a branch lands after `body[first]` and no later than `body[last]`,
+    // so that the second can run without the first.
+    static bool JumpedInto(const Insns& body, std::size_t first, std::size_t last) {
+        for (const Insn& in : body) {
+            if (in.relative && !IsCall(in) && in.target > body[first].rva && in.target <= body[last].rva) return true;
+        }
+        return false;
+    }
+
+    // Camera::UpdateViewMatrix keeps `this` in a callee-saved register and
+    // inverts the camera-to-world transform into the view matrix:
+    //   lea rdx, [this + transform] ; lea rcx, [this + view] ; call invert
+    // `this` is copied out of rcx in the entry chunk before the first call
+    // or branch, while rcx still holds it.
+    bool TransformInversion(std::uint32_t fn, std::uint32_t& transform) {
+        if (!an.IsFunctionStart(fn)) return false;
+        const Insns& body = an.Function(fn);
+        const Chunk* entry = an.ChunkAt(fn);
+        std::set<int> selves;
+        for (const Insn& in : body) {
+            if (in.rva < entry->begin) continue;
+            if (in.rva >= entry->end || in.relative || Clobbers(in, kRcx)) break;
+            const int dst = RegRegDst(in);
+            if (dst != Insn::kNone && IsMovRegReg(in, dst, kRcx)) selves.insert(dst);
+        }
+        if (selves.size() != 1) return false;
+        const int self = *selves.begin();
+        std::set<std::uint32_t> found;
+        for (std::size_t i = 0; i + 2 < body.size(); ++i) {
+            const Insn& a = body[i];
+            const Insn& b = body[i + 1];
+            const Insn& c = body[i + 2];
+            const bool leaves = IsCall(c) || (c.opcode == 0xE9 && c.relative && c.len == 5);
+            if (leaves && IsLea(a, kRdx) && a.IsMem(self) && IsLea(b, kRcx) && b.IsMem(self)
+                && a.disp >= 0 && b.disp >= a.disp + static_cast<std::int64_t>(kTransformFloats * 4)) {
+                found.insert(static_cast<std::uint32_t>(a.disp));
+            }
+        }
+        if (found.size() != 1) return false;
+        transform = *found.begin();
+        return true;
+    }
+
     static bool IsEpilogue(const Insn& in) {
         if (in.opcode == 0x8B && in.rex_w && in.IsMem(kRsp) && in.reg != kRcx) return true;  // mov reg, [rsp+x]
         if (in.vex && in.opcode2 == 0x28 && in.IsMem(kRsp)) return true;                     // vmovaps xmm, [rsp+x]
@@ -490,66 +531,75 @@ struct Discovery {
         return false;
     }
 
+    // ViewManager::Update hands the embedded render camera to
+    // Camera::UpdateViewMatrix. Up to the October 2026 builds it ends by
+    // restoring its saved registers and tail-jumping there with rcx at the
+    // camera. The December 2026 update goes on to the cameras of three more
+    // viewports after the render camera's, so it calls it instead:
+    //   lea rcx, [vm+camera] ; call
+    //   lea reg, [vm+camera] ; mov rcx, reg ; call   (reg kept for later)
+    //   lea rcx, [vm+camera] ; mov reg, rcx ; call
+    // The viewports' cameras go through the same derivation, which the hook
+    // tells apart by address. The view manager's constructor calls on the
+    // render camera with the same lea, so a hand-off counts only into a
+    // function that inverts the transform.
     bool HookTargets() {
         const std::uint32_t rc = t.view_manager_render_camera;
-        struct Tail { std::uint32_t jmp; std::uint32_t target; };
-        std::vector<Tail> tails;
+        struct Handoff { std::uint32_t site; std::uint32_t target; };
+        std::vector<Handoff> handoffs;
         std::set<std::uint32_t> seen;
+        constexpr std::uint32_t kNotInversion = UINT32_MAX;
+        std::map<std::uint32_t, std::uint32_t> inversions;  // function -> its transform offset
+        const auto inverts = [&](std::uint32_t target) {
+            const auto [it, added] = inversions.emplace(target, kNotInversion);
+            if (added) {
+                std::uint32_t transform = 0;
+                if (TransformInversion(target, transform)) it->second = transform;
+            }
+            return it->second != kNotInversion;
+        };
         for (std::uint32_t hit : img.Find(img.Text(), &rc, 4)) {
             const std::uint32_t fn = an.PrimaryOf(hit);
             if (fn == 0) continue;
             const Insns& body = an.Function(fn);
+            const auto hands = [&](std::size_t lea, std::size_t to) {
+                const Insn& in = body[to];
+                if (an.PrimaryOf(in.target) == fn || !inverts(in.target) || JumpedInto(body, lea, to)) return;
+                if (seen.insert(in.rva).second) handoffs.push_back({ in.rva, in.target });
+            };
             for (std::size_t i = 0; i < body.size(); ++i) {
                 const Insn& lea = body[i];
-                if (!IsLea(lea, kRcx) || lea.disp != static_cast<std::int64_t>(rc) || lea.index != Insn::kNone) continue;
+                if (lea.opcode != 0x8D || !lea.rex_w || !lea.HasMemory() || lea.disp != static_cast<std::int64_t>(rc)
+                    || lea.index != Insn::kNone || lea.base == Insn::kNone || lea.base == kRsp || lea.base == Insn::kRip) continue;
                 if (lea.rva > hit || hit >= lea.rva + lea.len) continue;
-                for (std::size_t j = i + 1; j < body.size() && j <= i + 12; ++j) {
-                    const Insn& in = body[j];
-                    if (in.opcode == 0xE9 && in.relative && in.len == 5) {
-                        if (seen.insert(in.rva).second) tails.push_back({ in.rva, in.target });
-                        break;
+                if (lea.reg == kRcx) {
+                    for (std::size_t j = i + 1; j < body.size() && j <= i + 12; ++j) {
+                        const Insn& in = body[j];
+                        if (in.opcode == 0xE9 && in.relative && in.len == 5) {
+                            hands(i, j);
+                            break;
+                        }
+                        if (!IsEpilogue(in)) break;
                     }
-                    if (!IsEpilogue(in)) break;
+                    std::size_t c = i + 1;
+                    if (c < body.size()) {
+                        const int copy = RegRegDst(body[c]);
+                        if (copy != Insn::kNone && copy != kRcx && IsMovRegReg(body[c], copy, kRcx)) ++c;
+                    }
+                    if (c < body.size() && IsCall(body[c])) hands(i, c);
+                } else if (lea.reg != kRsp && i + 2 < body.size() && IsMovRegReg(body[i + 1], kRcx, lea.reg) && IsCall(body[i + 2])) {
+                    hands(i, i + 2);
                 }
             }
         }
-        if (tails.size() != 1) return fail("view matrix: expected one tail jump with rcx at the render camera (+0x%X), found %zu", rc, tails.size());
-
-        const std::uint32_t vmx = tails[0].target;
-        if (!an.IsFunctionStart(vmx)) return fail("view matrix: tail jump target 0x%X is not a function entry", vmx);
-        std::vector<Ref> vmx_refs;
-        if (!CallsTo(vmx, "view matrix", vmx_refs)) return false;
-        if (vmx_refs.size() != 1) return fail("view matrix: expected the tail jump to be its only caller, found %zu", vmx_refs.size());
-
-        // Camera::UpdateViewMatrix keeps `this` in a callee-saved register and
-        // inverts the camera-to-world transform into the view matrix:
-        //   lea rdx, [this + transform] ; lea rcx, [this + view] ; call invert
-        // `this` is copied out of rcx in the entry chunk before the first call
-        // or branch, while rcx still holds it.
-        const Insns& vbody = an.Function(vmx);
-        const Chunk* entry = an.ChunkAt(vmx);
-        std::set<int> selves;
-        for (const Insn& in : vbody) {
-            if (in.rva < entry->begin) continue;
-            if (in.rva >= entry->end || in.relative) break;
-            const int dst = RegRegDst(in);
-            if (dst != Insn::kNone && IsMovRegReg(in, dst, kRcx)) selves.insert(dst);
+        if (handoffs.size() != 1) {
+            return fail("view matrix: expected one tail jump or call into a transform-to-view inversion with rcx at the render camera "
+                        "(+0x%X), found %zu", rc, handoffs.size());
         }
-        if (selves.size() != 1) return fail("view matrix: expected one copy of the camera pointer at the top of 0x%X, found %zu", vmx, selves.size());
-        const int self = *selves.begin();
-        std::vector<std::uint32_t> transforms;
-        for (std::size_t i = 0; i + 2 < vbody.size(); ++i) {
-            const Insn& a = vbody[i];
-            const Insn& b = vbody[i + 1];
-            if (IsLea(a, kRdx) && a.IsMem(self) && IsLea(b, kRcx) && b.IsMem(self) && IsCall(vbody[i + 2])
-                && a.disp >= 0 && b.disp >= a.disp + static_cast<std::int64_t>(kTransformFloats * 4)) {
-                transforms.push_back(static_cast<std::uint32_t>(a.disp));
-            }
-        }
-        if (transforms.size() != 1) return fail("view matrix: expected one transform-to-view inversion, found %zu", transforms.size());
+        const std::uint32_t vmx = handoffs[0].target;
 
-        const std::uint32_t update = an.PrimaryOf(tails[0].jmp);
-        if (update == 0 || !an.IsFunctionStart(update)) return fail("view manager update: the tail jump is not inside a function");
+        const std::uint32_t update = an.PrimaryOf(handoffs[0].site);
+        if (update == 0 || !an.IsFunctionStart(update)) return fail("view manager update: the hand-off is not inside a function");
         std::vector<Ref> callers;
         if (!CallsTo(update, "view manager update", callers)) return false;
         if (callers.size() != 1) return fail("view manager update: expected one caller, found %zu", callers.size());
@@ -572,7 +622,7 @@ struct Discovery {
 
         t.camera_view_matrix_rva = vmx;
         t.view_manager_update_rva = update;
-        t.camera_world_transform = transforms[0];
+        t.camera_world_transform = inversions.at(vmx);
         t.camera_world_transform_floats = kTransformFloats;
         t.view_manager_ptr_rva = vm_static;
         return true;
@@ -698,10 +748,69 @@ struct Discovery {
         return true;
     }
 
+    static std::size_t ComparesPhase(const Insns& body, std::size_t below, const Insn& write) {
+        for (std::size_t k = below; k-- > 0 && below - k <= 8;) {
+            if (IsCmpDwordImm8(body[k]) && body[k].IsMem(write.base) && body[k].disp == write.disp) return k;
+        }
+        return SIZE_MAX;
+    }
+
+    // The December 2026 shape of the countdown tick below, ending at the phase
+    // write body[w].
+    static bool CorrectedTick(const Insns& body, std::size_t w, std::size_t& cmp_phase, std::size_t& countdown) {
+        if (w < 6) return false;
+        const Insn& write = body[w];
+        std::size_t js = w - 1;
+        if (body[js].opcode == 0xB1 && !body[js].rex_b) --js;  // mov cl, imm8
+        const Insn& sign = body[js];
+        const Insn& test = body[js - 1];
+        const std::uint32_t past = write.rva + write.len;  // where a branch skipping the write lands, or beyond
+        const bool is_js = sign.relative && ((sign.opcode == 0x0F && sign.opcode2 == 0x88) || sign.opcode == 0x78) && sign.target >= past;
+        const bool tests_eax = test.opcode == 0x85 && test.has_modrm && test.mod == 3 && test.reg == kRax && test.rm == kRax;
+        if (!is_js || !tests_eax || !IsCall(body[js - 2])) return false;
+
+        const auto loads_countdown = [&](const Insn& in) {
+            return in.opcode == 0x8B && !in.rex_w && !in.opsize16 && in.reg == kRdx && in.IsMem(write.base) && in.disp > 0;
+        };
+        const auto loads_static = [](const Insn& in) { return IsMovRegFromMem(in, kRcx) && in.IsRipRelative(); };
+        const std::size_t a = js - 4, b = js - 3;
+        if (loads_countdown(body[a]) && loads_static(body[b])) countdown = a;
+        else if (loads_static(body[a]) && loads_countdown(body[b])) countdown = b;
+        else return false;
+        if (JumpedInto(body, a, js - 2)) return false;
+
+        cmp_phase = ComparesPhase(body, a, write);
+        if (cmp_phase == SIZE_MAX) return false;
+        bool jne = false;
+        for (std::size_t k = cmp_phase + 1; k < a; ++k) {
+            const Insn& in = body[k];
+            const bool is_jne = in.relative && (in.opcode == 0x75 || (in.opcode == 0x0F && in.opcode2 == 0x85));
+            if (!jne && is_jne && in.target >= past) jne = true;
+            else if (in.opcode != 0x89 && in.opcode != 0x8B) return false;
+        }
+        if (!jne) return false;
+
+        // The object is still in its register at the write, across a call.
+        const int base = write.base;
+        const bool call_preserved = base == kRbx || (base >= kRbp && base <= kRdi) || base >= kR12;
+        if (!call_preserved) return false;
+        for (std::size_t k = cmp_phase + 1; k < w; ++k) {
+            if (!IsCall(body[k]) && Clobbers(body[k], base)) return false;
+        }
+        return true;
+    }
+
     // The countdown tick:
     //   cmp dword [this+countdown], 0 ; jl done
     //   cmp dword [this+phase], N ; ... jne
     //   mov dword [this+phase], N+1 ; call SetRaceStarted
+    // or, from the December 2026 update, which first corrects the countdown
+    // for the network clock in a call that returns it:
+    //   cmp dword [this+phase], N ; ... jne done
+    //   mov edx, [this+countdown] ; mov rcx, [rip+static] ; call
+    //   test eax, eax ; js done ; [mov cl, imm8]
+    //   mov dword [this+phase], N+1 ; call SetRaceStarted
+    // (the two loads in either order, and nothing but moves around the jne)
     // where SetRaceStarted is the leaf `mov [rip+flag], cl ; ret`.
     bool RacePhase() {
         std::set<std::uint32_t> setters;
@@ -723,19 +832,20 @@ struct Discovery {
                 if (w == SIZE_MAX) continue;
                 const Insn& write = body[w];
                 if (write.index != Insn::kNone || write.base == kRsp || write.base == Insn::kRip || write.disp <= 0) continue;
-                std::size_t cmp_phase = SIZE_MAX;
-                for (std::size_t k = w; k-- > 0 && w - k <= 8;) {
-                    const Insn& in = body[k];
-                    if (IsCmpDwordImm8(in) && in.IsMem(write.base) && in.disp == write.disp) { cmp_phase = k; break; }
+                std::size_t cmp_phase = ComparesPhase(body, w, write);
+                std::size_t countdown = SIZE_MAX;  // the instruction reading the countdown
+                if (cmp_phase != SIZE_MAX && cmp_phase >= 2) {
+                    const Insn& jl = body[cmp_phase - 1];
+                    const Insn& cmp_cd = body[cmp_phase - 2];
+                    const bool is_jl = jl.relative && ((jl.opcode == 0x0F && jl.opcode2 == 0x8C) || jl.opcode == 0x7C);
+                    if (is_jl && IsCmpDwordImm8(cmp_cd) && cmp_cd.IsMem(write.base) && cmp_cd.imm == 0 && cmp_cd.disp > 0) {
+                        countdown = cmp_phase - 2;
+                    }
                 }
-                if (cmp_phase == SIZE_MAX || cmp_phase < 2) continue;
-                const Insn& jl = body[cmp_phase - 1];
-                const Insn& cmp_cd = body[cmp_phase - 2];
-                const bool is_jl = jl.relative && ((jl.opcode == 0x0F && jl.opcode2 == 0x8C) || jl.opcode == 0x7C);
-                if (!is_jl || !IsCmpDwordImm8(cmp_cd) || !cmp_cd.IsMem(write.base) || cmp_cd.imm != 0 || cmp_cd.disp <= 0) continue;
+                if (countdown == SIZE_MAX && !CorrectedTick(body, w, cmp_phase, countdown)) continue;
                 const std::int64_t from = body[cmp_phase].imm;
                 if (from <= 0 || write.imm != from + 1) continue;
-                ticks.push_back({ s, static_cast<std::uint32_t>(write.disp), static_cast<std::uint32_t>(cmp_cd.disp),
+                ticks.push_back({ s, static_cast<std::uint32_t>(write.disp), static_cast<std::uint32_t>(body[countdown].disp),
                                   static_cast<std::uint32_t>(from), static_cast<std::uint32_t>(write.imm) });
             }
         }
@@ -853,7 +963,10 @@ struct Discovery {
         //   add eax, -lo ; cmp eax, hi - lo   ->   (state - lo) <= hi - lo
         struct Range { std::uint32_t field, lo, hi; bool operator<(const Range& o) const {
             return field < o.field || (field == o.field && (lo < o.lo || (lo == o.lo && hi < o.hi))); } };
-        std::set<Range> ranges;
+        // The December 2026 update also checks the client's state against the
+        // range for connecting, so of several the session's is the one checked
+        // in functions that ask the NetServer too.
+        std::set<Range> ranges, with_server;
         for (const Getter& g : StateGetters(client)) {
             const Insns& b = *g.body;
             if (g.index + 2 >= b.size()) continue;
@@ -862,9 +975,14 @@ struct Discovery {
             if (add.opcode == 0x83 && add.mod == 3 && add.rm == kRax && add.reg == 0 && add.imm < 0
                 && cmp.opcode == 0x83 && cmp.mod == 3 && cmp.rm == kRax && cmp.reg == 7 && cmp.imm >= 0) {
                 const auto lo = static_cast<std::uint32_t>(-add.imm);
-                ranges.insert({ g.field, lo, lo + static_cast<std::uint32_t>(cmp.imm) });
+                const Range range{ g.field, lo, lo + static_cast<std::uint32_t>(cmp.imm) };
+                ranges.insert(range);
+                for (const Insn& in : b) {
+                    if (in.IsRipRelative() && in.RipTarget() == server) with_server.insert(range);
+                }
             }
         }
+        if (ranges.size() > 1 && with_server.size() == 1) ranges = with_server;
         if (ranges.size() != 1) return fail("NetClient: expected one session-state range check, found %zu", ranges.size());
 
         std::set<std::uint32_t> server_fields;
@@ -897,10 +1015,13 @@ bool DiscoverOffsets(const ImageView& view, OffsetTable& out, std::string& failu
     }
     std::string pause_failure;
     if (!d.Pause()) pause_failure = failure;
-    if (!d.Network()) return false;
+    std::string network_failure;
+    if (!d.Network()) network_failure = failure;
     if (!IsProfileComplete(BuildProfile{ "discovered", {}, d.t })) return fail("discovery: a required value resolved to zero");
     out = d.t;
     failure = pause_failure;
+    if (!pause_failure.empty() && !network_failure.empty()) failure += "; ";
+    failure += network_failure;
     return true;
 }
 

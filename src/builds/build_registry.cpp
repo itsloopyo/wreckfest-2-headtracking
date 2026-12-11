@@ -73,23 +73,29 @@ bool Discover(void* moduleBase, const PeFingerprint& running, OffsetTable& out) 
     } else if (failure.empty()) {
         Log::Line("[build] runtime discovery resolved every value in %lld ms", ms);
     } else {
-        Log::Line("[build] runtime discovery resolved every required value in %lld ms; the pause chain was "
-                  "not found (%s), so pause is not detected on the discovered route", ms, failure.c_str());
+        Log::Line("[build] runtime discovery resolved every required value in %lld ms. Not found: %s",
+                  ms, failure.c_str());
     }
     return ok;
 }
 
 // A measured profile and the discovered values describe the same build, so any
 // difference is a fault in one of them, and nothing says which. Each difference
-// is logged and the count returned. A pause chain discovery did not find is a
-// gap, not a difference.
+// is logged and the count returned. A pause chain or network state discovery
+// did not find is a gap, not a difference.
 int CrossCheck(const BuildProfile& profile, const OffsetTable& found) {
     const bool pause_found = found.pause_state_ptr_rva != 0;
+    const bool net_found = found.net_client_ptr_rva != 0;
     int differences = 0;
     for (std::size_t i = 0; i < kOffsetFieldCount; ++i) {
         const OffsetField& f = kOffsetFields[i];
         if (!pause_found && (f.member == &OffsetTable::pause_state_ptr_rva || f.member == &OffsetTable::pause_state_object
                              || f.member == &OffsetTable::pause_state_paused)) {
+            continue;
+        }
+        if (!net_found && (f.member == &OffsetTable::net_client_ptr_rva || f.member == &OffsetTable::net_client_state
+                           || f.member == &OffsetTable::net_client_session_lo || f.member == &OffsetTable::net_client_session_hi
+                           || f.member == &OffsetTable::net_server_ptr_rva || f.member == &OffsetTable::net_server_state)) {
             continue;
         }
         const unsigned int want = profile.Offsets.*f.member;
@@ -101,7 +107,7 @@ int CrossCheck(const BuildProfile& profile, const OffsetTable& found) {
     }
     if (differences == 0) {
         Log::Line("[build] runtime discovery agrees with %s on every value%s", profile.Name,
-                  pause_found ? "" : " it resolved");
+                  pause_found && net_found ? "" : " it resolved");
     }
     return differences;
 }

@@ -137,7 +137,8 @@ struct NetworkState {
 // This is diagnostic only. Head tracking follows the head online exactly as it
 // does offline, so nothing here gates anything and a chain that faults costs a
 // log line rather than the mod - it reports no session and says so once through
-// the fault latch, rather than guessing in either direction. Call from the
+// the fault latch, rather than guessing in either direction. A build whose
+// network state was not found reports no session. Call from the
 // render thread.
 NetworkState ReadNetworkState();
 

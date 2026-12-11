@@ -262,11 +262,13 @@ bool InitGameState() {
                    offsets.race_phase_racing,
                    offsets.countdown_ms_offset };
 
-    g_net = { module_base + offsets.net_client_ptr_rva,
+    // Zero means the network state was not found on this build, and nothing
+    // reads or logs it.
+    g_net = { offsets.net_client_ptr_rva == 0 ? 0 : module_base + offsets.net_client_ptr_rva,
               offsets.net_client_state,
               offsets.net_client_session_lo,
               offsets.net_client_session_hi,
-              module_base + offsets.net_server_ptr_rva,
+              offsets.net_server_ptr_rva == 0 ? 0 : module_base + offsets.net_server_ptr_rva,
               offsets.net_server_state };
 
     g_controllers = {{
@@ -384,6 +386,7 @@ NetworkState ReadNetworkState() {
     // networking yet" from "state zero", and leaving the previous value in place
     // would hide the transition.
     NetworkState state;
+    if (g_net.client_static == 0) return state;
 
     std::uint32_t client = 0;
     switch (ReadSingletonState(g_net.client_static, g_net.client_state, client)) {
@@ -419,6 +422,7 @@ void LogNetworkState(const NetworkState& state) {
     static std::uint32_t last_server = 0;
     static bool known = false;
 
+    if (g_net.client_static == 0) return;
     if (known && state.client_state == last_client && state.server_state == last_server) return;
     last_client = state.client_state;
     last_server = state.server_state;

@@ -105,7 +105,7 @@ void InstalledImageTest(const std::string& path) {
     const bool ok = DiscoverOffsets({ img.bytes.data(), img.bytes.size(), img.image_base }, found, failure);
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
     std::printf("  discovery took %lld ms\n", static_cast<long long>(ms));
-    if (!ok) std::printf("  discovery failed: %s\n", failure.c_str());
+    if (!failure.empty()) std::printf("  not resolved: %s\n", failure.c_str());
     if (!Check(ok, "discovery resolves every value")) return;
     Check(failure.empty(), "including the pause chain");
 
@@ -183,6 +183,31 @@ void ResolvesWithoutPause(const char* title, const Faults& faults, const char* e
     want.pause_state_ptr_rva = 0;
     want.pause_state_object = 0;
     want.pause_state_paused = 0;
+    CheckTable(got, want);
+}
+
+// The network state is optional too: only a log line reads it.
+void ResolvesWithoutNetwork(const char* title, const Faults& faults, const std::string& expect_failure) {
+    std::printf("%s\n", title);
+    const Fixture fx({}, faults, false);
+    OffsetTable got{};
+    std::string failure;
+    const bool ok = Discover(fx, got, failure);
+    std::printf("  failure: %s\n", failure.c_str());
+    if (!Check(ok, "discovery still resolves the required values")) return;
+    Check(failure == expect_failure, "and names the network check that failed");
+    OffsetTable want = fx.expected;
+    want.net_client_ptr_rva = 0;
+    want.net_client_state = 0;
+    want.net_client_session_lo = 0;
+    want.net_client_session_hi = 0;
+    want.net_server_ptr_rva = 0;
+    want.net_server_state = 0;
+    if (faults.no_pause_strings) {
+        want.pause_state_ptr_rva = 0;
+        want.pause_state_object = 0;
+        want.pause_state_paused = 0;
+    }
     CheckTable(got, want);
 }
 
@@ -270,7 +295,7 @@ void RegistryRoutesUnknownBuildThroughDiscovery() {
     }
 
     Faults broken;
-    broken.no_range_check = true;
+    broken.no_gameplay_reader = true;
     const Fixture bad({}, broken, true);
     Check(SelectProfile(const_cast<std::uint8_t*>(bad.image.data())) == ProfileSelection::NoMatch,
           "a broken image afterwards is NoMatch");
@@ -293,7 +318,7 @@ void RegistryOnAMeasuredFingerprint() {
     Check(p.Fingerprint.CheckSum == 0, "the newest profile's CheckSum is the zero the fixture writes");
 
     Faults broken;
-    broken.no_range_check = true;
+    broken.no_gameplay_reader = true;
     const Fixture undiscoverable(StampedAs(p), broken, true);
     Check(SelectProfile(const_cast<std::uint8_t*>(undiscoverable.image.data())) == ProfileSelection::Matched,
           "where discovery fails, the measured profile runs");
@@ -337,11 +362,35 @@ int main() {
         ResolvesWithoutPause("Two functions name the pause events", f,
                              "pause: expected one function naming both pause events, found 2 / 2");
     }
+    const std::string handoffs = "view matrix: expected one tail jump or call into a transform-to-view inversion with rcx at the "
+                                 "render camera (+0x1350), found ";
     {
         Faults f;
         f.second_tail_jump = true;
         Rejects("Two tail jumps into the view matrix derivation", f,
-                "view matrix: expected one tail jump with rcx at the render camera (+0x1350), found 2");
+                handoffs + "2");
+    }
+    Resolves("The update's tail jump into a derivation the viewports call and tail-jump to as well", Layout{},
+             [] { Faults f; f.viewport_callers = true; return f; }());
+    Rejects("A tail jump into a function that inverts nothing", [] { Faults f; f.no_inversion = true; return f; }(), handoffs + "0");
+    for (const char* shape : { "copy_backwards", "copy_32", "elsewhere" }) {
+        Faults f;
+        f.update_handoff = shape;
+        Rejects((std::string("The update handing on something else than the render camera (") + shape + ")").c_str(), f, handoffs + "0");
+    }
+    for (const char* shape : { "call", "copy", "copy_out" }) {
+        Faults f;
+        f.update_handoff = shape;
+        Resolves((std::string("The update calling the view matrix derivation on the render camera (") + shape + ")").c_str(), Layout{}, f);
+        Resolves((std::string("The same, with every address, static, vtable and field moved (") + shape + ")").c_str(), Relocated(), f);
+        f.handoff_joined = true;
+        Rejects((std::string("A branch landing on the update's call with rcx the view manager (") + shape + ")").c_str(), f, handoffs + "0");
+        f.handoff_joined = false;
+        f.second_tail_jump = true;
+        Rejects((std::string("A tail jump and a call handing on the render camera (") + shape + ")").c_str(), f, handoffs + "2");
+        f.second_tail_jump = false;
+        f.no_inversion = true;
+        Rejects((std::string("The update calling a function that inverts nothing (") + shape + ")").c_str(), f, handoffs + "0");
     }
     {
         Faults f;
@@ -407,25 +456,51 @@ int main() {
     {
         Faults f;
         f.no_range_check = true;
-        Rejects("No session range check on the NetClient state", f,
+        ResolvesWithoutNetwork("No session range check on the NetClient state", f,
+                "NetClient: expected one session-state range check, found 0");
+        f.no_pause_strings = true;
+        ResolvesWithoutNetwork("Neither the network state nor the pause events", f,
+                "pause: expected one function naming both pause events, found 0 / 0; "
                 "NetClient: expected one session-state range check, found 0");
     }
     {
         Faults f;
         f.second_range_check = true;
-        Rejects("Two different session range checks on the NetClient", f,
+        ResolvesWithoutNetwork("Two different session range checks on the NetClient", f,
                 "NetClient: expected one session-state range check, found 2");
+        f.session_asks_server = true;
+        Resolves("Two range checks, one of them beside the NetServer", Layout{}, f);
     }
     {
         Faults f;
         f.second_server_field = true;
-        Rejects("Two NetServer state getters reading different fields", f,
+        ResolvesWithoutNetwork("Two NetServer state getters reading different fields", f,
                 "NetServer: expected one state field across its getters, found 2");
     }
     {
         Faults f;
         f.second_countdown_tick = true;
         Rejects("Two countdown ticks", f, "race phase: expected one countdown tick, found 2");
+        f.countdown_call = "corrected";
+        Rejects("A corrected countdown tick and a plain one", f, "race phase: expected one countdown tick, found 2");
+    }
+    for (const char* shape : { "corrected", "static_first", "no_cl" }) {
+        Faults f;
+        f.countdown_call = shape;
+        Resolves((std::string("The countdown tick correcting the countdown in a call, ") + shape).c_str(), Layout{}, f);
+        Resolves((std::string("The same, with every address, static, vtable and field moved, ") + shape).c_str(), Relocated(), f);
+    }
+    for (const char* shape : { "unsigned", "joined", "short_js", "base_lost", "phase_jge", "flags_lost" }) {
+        Faults f;
+        f.countdown_call = shape;
+        Rejects((std::string("The corrected countdown tick broken, ") + shape).c_str(), f, "race phase: expected one countdown tick, found 0");
+    }
+    {
+        Faults f;
+        f.update_handoff = "copy";
+        f.countdown_call = "corrected";
+        Resolves("Both December 2026 shapes at once", Layout{}, f);
+        Resolves("The same, with every address, static, vtable and field moved", Relocated(), f);
     }
     {
         Faults f;
